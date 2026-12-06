@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/BlazorSprintBoard.Client/BlazorSprintBoard.Client.csproj" />
+    <Project Path="src/BlazorSprintBoard.Core/BlazorSprintBoard.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/BlazorSprintBoard.Client.Tests/BlazorSprintBoard.Client.Tests.csproj" Id="e8b3778d-c3ac-4358-9482-a74498a32854" />
+    <Project Path="tests/BlazorSprintBoard.Core.Tests/BlazorSprintBoard.Core.Tests.csproj" Id="f344a7d2-c349-4b0f-8103-7db08f6806e9" />
+  </Folder>
+</Solution>
