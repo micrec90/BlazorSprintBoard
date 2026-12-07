@@ -1,7 +1,343 @@
 ﻿@page "/"
+@implements IDisposable
+@using System.ComponentModel.DataAnnotations
+@using BlazorSprintBoard.Client.Services
+@using BlazorSprintBoard.Core.Models
+@using BlazorSprintBoard.Core.Services
+@inject BoardStateService BoardState
 
-<PageTitle>Home</PageTitle>
+<PageTitle>@BoardState.SprintName — BlazorSprintBoard</PageTitle>
 
-<h1>Hello, world!</h1>
+<div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
+    <div>
+        <h1 class="h3 fw-bold mb-1">@BoardState.SprintName</h1>
+        <p class="text-muted small mb-0">
+            Drag cards across columns or use arrow buttons. Local storage stays active even when remote sync throws a tantrum.
+        </p>
+    </div>
 
-Welcome to your new app.
+    @if (BoardState.IsInitialized)
+    {
+        var metrics = BoardState.GetMetrics();
+        <div class="text-md-end small">
+            <div class="fw-semibold">
+                Points Done: @metrics.CompletedStoryPoints / @metrics.TotalStoryPoints
+            </div>
+            <div class="text-muted">
+                Tasks Done: @metrics.CompletedTasks / @metrics.TotalTasks
+            </div>
+        </div>
+    }
+</div>
+
+@if (!BoardState.IsInitialized)
+{
+    <p class="text-muted">Loading sprint board...</p>
+}
+else
+{
+    <!-- Sync Mode & Status Bar -->
+    <div class="card mb-3">
+        <div class="card-body py-2">
+            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                <div class="d-flex flex-wrap align-items-center gap-2">
+                    <label class="small fw-semibold mb-0">Mode:</label>
+                    <select class="form-select form-select-sm w-auto"
+                            value="@BoardState.ActiveSyncMode"
+                            @onchange="HandleSyncModeChangedAsync">
+                        <option value="@SyncMode.LocalOnly">Local Only (localStorage)</option>
+                        <option value="@SyncMode.SimulatedApi">Simulated API</option>
+                        <option value="@SyncMode.RestApi">REST API (HttpClient)</option>
+                    </select>
+
+                    @if (BoardState.ActiveSyncMode == SyncMode.SimulatedApi)
+                    {
+                        <div class="form-check form-switch ms-2 mb-0">
+                            <input class="form-check-input"
+                                   type="checkbox"
+                                   id="simFailureSwitch"
+                                   checked="@BoardState.SimulateApiFailure"
+                                   @onchange="HandleSimulateFailureChanged" />
+                            <label class="form-check-label small" for="simFailureSwitch">
+                                Simulate API Failure
+                            </label>
+                        </div>
+                    }
+                </div>
+
+                <div class="d-flex align-items-center gap-2">
+                    @if (BoardState.LastSyncedAtUtc is not null)
+                    {
+                        <span class="text-muted small">
+                            Last sync: @BoardState.LastSyncedAtUtc.Value.ToLocalTime().ToString("HH:mm:ss")
+                        </span>
+                    }
+                    <button type="button"
+                            class="btn btn-outline-primary btn-sm"
+                            disabled="@BoardState.IsSyncing"
+                            @onclick="HandleSyncNowAsync">
+                        @(BoardState.IsSyncing ? "Syncing..." : "Sync Now")
+                    </button>
+                </div>
+            </div>
+
+            @if (BoardState.LastSyncResult is not null)
+            {
+                <div class="alert @(BoardState.LastSyncResult.Succeeded ? "alert-success" : "alert-warning") py-1 px-2 mt-2 mb-0 small" role="alert">
+                    <strong>@BoardState.LastSyncResult.ProviderName:</strong> @BoardState.LastSyncResult.Message
+                </div>
+            }
+        </div>
+    </div>
+
+    <!-- Add Task Form -->
+    <div class="card mb-4">
+        <div class="card-header fw-semibold py-2">Add Sprint Task</div>
+        <div class="card-body py-3">
+            <EditForm Model="_taskForm" OnValidSubmit="HandleAddTaskAsync">
+                <DataAnnotationsValidator />
+                <ValidationSummary class="text-danger small mb-2" />
+
+                <div class="row g-2 align-items-end">
+                    <div class="col-md-4">
+                        <label class="form-label small mb-1">Title</label>
+                        <InputText class="form-control form-control-sm"
+                                   @bind-Value="_taskForm.Title"
+                                   placeholder="e.g. Fix flaky CI cache" />
+                    </div>
+
+                    <div class="col-md-3">
+                        <label class="form-label small mb-1">Description</label>
+                        <InputText class="form-control form-control-sm"
+                                   @bind-Value="_taskForm.Description"
+                                   placeholder="Optional context" />
+                    </div>
+
+                    <div class="col-md-2">
+                        <label class="form-label small mb-1">Priority</label>
+                        <InputSelect class="form-select form-select-sm" @bind-Value="_taskForm.Priority">
+                            @foreach (var priority in Enum.GetValues<TaskPriority>())
+                            {
+                                <option value="@priority">@priority</option>
+                            }
+                        </InputSelect>
+                    </div>
+
+                    <div class="col-md-1">
+                        <label class="form-label small mb-1">Pts</label>
+                        <InputNumber class="form-control form-control-sm" @bind-Value="_taskForm.StoryPoints" />
+                    </div>
+
+                    <div class="col-md-2">
+                        <button type="submit" class="btn btn-primary btn-sm w-100">Add Task</button>
+                    </div>
+                </div>
+            </EditForm>
+        </div>
+    </div>
+
+    <!-- Kanban Columns -->
+    var currentMetrics = BoardState.GetMetrics();
+    <div class="row g-3">
+        @foreach (var colStatus in currentMetrics.Columns)
+        {
+            var columnTasks = BoardState.Tasks
+                .Where(t => t.Column == colStatus.Column)
+                .OrderByDescending(t => t.Priority)
+                .ThenByDescending(t => t.UpdatedAtUtc)
+                .ToList();
+
+            var isDropTarget = _dragOverColumn == colStatus.Column;
+
+            <div class="col-xl-3 col-md-6"
+                 @ondragover:preventDefault
+                 @ondragenter="() => _dragOverColumn = colStatus.Column"
+                 @ondrop="() => HandleDropAsync(colStatus.Column)">
+                <div class="card h-100 @(colStatus.IsOverLimit ? "border-danger" : isDropTarget ? "border-primary" : "")">
+                    <div class="card-header d-flex justify-content-between align-items-center py-2">
+                        <div>
+                            <span class="fw-semibold">@FormatColumnName(colStatus.Column)</span>
+                            <span class="badge bg-secondary ms-1">
+                                @colStatus.CurrentCount@(colStatus.MaxWipLimit > 0 ? $"/{colStatus.MaxWipLimit}" : "")
+                            </span>
+                        </div>
+                        <span class="text-muted small">@colStatus.TotalStoryPoints pts</span>
+                    </div>
+
+                    @if (colStatus.IsOverLimit)
+                    {
+                        <div class="alert alert-danger py-1 px-2 m-2 mb-0 small">
+                            WIP limit exceeded (@colStatus.CurrentCount of @colStatus.MaxWipLimit). Multitasking is a myth.
+                        </div>
+                    }
+
+                    <div class="card-body p-2 d-flex flex-column gap-2">
+                        @if (columnTasks.Count == 0)
+                        {
+                            <div class="text-muted small text-center py-4 border border-dashed rounded">
+                                Drop a card here
+                            </div>
+                        }
+                        else
+                        {
+                            @foreach (var task in columnTasks)
+                            {
+                                var prevColumn = GetAdjacentColumn(task.Column, -1);
+                                var nextColumn = GetAdjacentColumn(task.Column, 1);
+
+                                <div class="card shadow-sm"
+                                     draggable="true"
+                                     @ondragstart="() => _draggedTaskId = task.Id"
+                                     @ondragend="() => { _draggedTaskId = null; _dragOverColumn = null; }">
+                                    <div class="card-body p-2">
+                                        <div class="d-flex justify-content-between align-items-start gap-2 mb-1">
+                                            <span class="fw-semibold small">@task.Title</span>
+                                            <span class="badge @GetPriorityBadgeClass(task.Priority)">@task.Priority</span>
+                                        </div>
+
+                                        @if (!string.IsNullOrWhiteSpace(task.Description))
+                                        {
+                                            <p class="text-muted small mb-2">@task.Description</p>
+                                        }
+
+                                        <div class="d-flex justify-content-between align-items-center">
+                                            <span class="badge bg-light text-dark border small">@task.StoryPoints pt</span>
+
+                                            <div class="btn-group btn-group-sm" role="group" aria-label="Task actions">
+                                                @if (prevColumn is not null)
+                                                {
+                                                    <button type="button"
+                                                            class="btn btn-outline-secondary py-0 px-1"
+                                                            title="Move to @FormatColumnName(prevColumn.Value)"
+                                                            @onclick="() => BoardState.MoveTaskAsync(task.Id, prevColumn.Value)">
+                                                        ←
+                                                    </button>
+                                                }
+                                                @if (nextColumn is not null)
+                                                {
+                                                    <button type="button"
+                                                            class="btn btn-outline-secondary py-0 px-1"
+                                                            title="Move to @FormatColumnName(nextColumn.Value)"
+                                                            @onclick="() => BoardState.MoveTaskAsync(task.Id, nextColumn.Value)">
+                                                        →
+                                                    </button>
+                                                }
+                                                <button type="button"
+                                                        class="btn btn-outline-danger py-0 px-1"
+                                                        title="Delete task"
+                                                        @onclick="() => BoardState.DeleteTaskAsync(task.Id)">
+                                                    ×
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            }
+                        }
+                    </div>
+                </div>
+            </div>
+        }
+    </div>
+}
+
+@code {
+    private TaskFormModel _taskForm = new();
+    private Guid? _draggedTaskId;
+    private BoardColumn? _dragOverColumn;
+
+    protected override async Task OnInitializedAsync()
+    {
+        BoardState.OnChange += HandleStateChanged;
+        await BoardState.InitializeAsync();
+    }
+
+    private async Task HandleAddTaskAsync()
+    {
+        await BoardState.AddTaskAsync(
+            _taskForm.Title,
+            _taskForm.Description,
+            _taskForm.Priority,
+            _taskForm.StoryPoints,
+            BoardColumn.Backlog);
+
+        _taskForm = new TaskFormModel();
+    }
+
+    private async Task HandleDropAsync(BoardColumn targetColumn)
+    {
+        var taskId = _draggedTaskId;
+        _draggedTaskId = null;
+        _dragOverColumn = null;
+
+        if (taskId is not null)
+        {
+            await BoardState.MoveTaskAsync(taskId.Value, targetColumn);
+        }
+    }
+
+    private async Task HandleSyncModeChangedAsync(ChangeEventArgs e)
+    {
+        if (e.Value is not null && Enum.TryParse<SyncMode>(e.Value.ToString(), out var mode))
+        {
+            await BoardState.SetSyncModeAsync(mode);
+        }
+    }
+
+    private void HandleSimulateFailureChanged(ChangeEventArgs e)
+    {
+        BoardState.SimulateApiFailure = e.Value is bool b && b;
+    }
+
+    private Task HandleSyncNowAsync() => BoardState.SyncNowAsync();
+
+    private static string FormatColumnName(BoardColumn column) => column switch
+    {
+        BoardColumn.Backlog => "Backlog",
+        BoardColumn.InProgress => "In Progress",
+        BoardColumn.Review => "Code Review",
+        BoardColumn.Done => "Done",
+        _ => column.ToString()
+    };
+
+    private static string GetPriorityBadgeClass(TaskPriority priority) => priority switch
+    {
+        TaskPriority.Critical => "bg-danger",
+        TaskPriority.High => "bg-warning text-dark",
+        TaskPriority.Medium => "bg-info text-dark",
+        _ => "bg-secondary"
+    };
+
+    private static BoardColumn? GetAdjacentColumn(BoardColumn current, int delta)
+    {
+        var order = new[]
+        {
+            BoardColumn.Backlog,
+            BoardColumn.InProgress,
+            BoardColumn.Review,
+            BoardColumn.Done
+        };
+
+        var idx = Array.IndexOf(order, current) + delta;
+        return idx >= 0 && idx < order.Length ? order[idx] : null;
+    }
+
+    private void HandleStateChanged() => InvokeAsync(StateHasChanged);
+
+    public void Dispose() => BoardState.OnChange -= HandleStateChanged;
+
+    private sealed class TaskFormModel
+    {
+        [Required(ErrorMessage = "Task title is required.")]
+        [StringLength(100, ErrorMessage = "Title must be 100 characters or fewer.")]
+        public string Title { get; set; } = string.Empty;
+
+        [StringLength(300, ErrorMessage = "Description must be 300 characters or fewer.")]
+        public string Description { get; set; } = string.Empty;
+
+        public TaskPriority Priority { get; set; } = TaskPriority.Medium;
+
+        [Range(1, 21, ErrorMessage = "Story points must be between 1 and 21.")]
+        public int StoryPoints { get; set; } = 3;
+    }
+}
